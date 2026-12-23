@@ -1,0 +1,71 @@
+diff --git a/src/libslic3r/AppConfig.cpp b/src/libslic3r/AppConfig.cpp
+index 8fcddae..a202fc0 100644
+--- a/src/libslic3r/AppConfig.cpp
++++ b/src/libslic3r/AppConfig.cpp
+@@ -58,7 +58,8 @@ using namespace nlohmann;
+ 
+ namespace Slic3r {
+ 
+-static const std::string VERSION_CHECK_URL = "https://check-version.orcaslicer.com/latest";
++// U1-PLUS: look for new versions of this build (official OrcaSlicer + the U1 filament button).
++static const std::string VERSION_CHECK_URL = "https://api.github.com/repos/@U1PLUS_REPO@/releases/latest";
+ static const std::string PROFILE_UPDATE_URL = "https://check-version.orcaslicer.com/profile";
+ 
+ constexpr const char* CONFIG_ORCA_UPDATER_URL = "orca_updater_url";
+diff --git a/src/slic3r/GUI/Plater.cpp b/src/slic3r/GUI/Plater.cpp
+index 37a3ff1..6d2447f 100644
+--- a/src/slic3r/GUI/Plater.cpp
++++ b/src/slic3r/GUI/Plater.cpp
+@@ -5828,8 +5828,34 @@ void Sidebar::on_filaments_delete(size_t filament_id)
+     update_dynamic_filament_list();
+ }
+ 
++// U1-PLUS: the Snapmaker U1 firmware maps up to 32 logical filaments (T0-T31) onto its
++// 4 toolheads, so a project may list more filaments than toolheads, as Snapmaker Orca allows.
++// These helpers let the sidebar show "Add one filament" / "Remove last filament" for it.
++static constexpr size_t U1PLUS_MAX_FILAMENTS = 32;
++
++static bool u1plus_allows_extra_filaments()
++{
++    PresetBundle &preset_bundle = *wxGetApp().preset_bundle;
++    if (preset_bundle.is_bbl_vendor())
++        return false;
++    const auto &cfg = preset_bundle.printers.get_edited_preset().config;
++    if (cfg.opt_bool("single_extruder_multi_material"))
++        return false;
++    const auto *model = cfg.option<ConfigOptionString>("printer_model");
++    return model != nullptr && boost::algorithm::istarts_with(model->value, "Snapmaker U1");
++}
++
++static size_t u1plus_toolhead_count()
++{
++    const auto &cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
++    const auto *nozzles = cfg.option<ConfigOptionFloats>("nozzle_diameter");
++    return nozzles != nullptr ? std::max<size_t>(1, nozzles->values.size()) : 1;
++}
++
+ void Sidebar::add_filament() {
+     if (p->combos_filament.size() >= MAXIMUM_EXTRUDER_NUMBER) return;
++    // U1-PLUS: keep within the firmware's logical filament range.
++    if (u1plus_allows_extra_filaments() && wxGetApp().preset_bundle->num_physical_filaments() >= U1PLUS_MAX_FILAMENTS) return;
+     wxColour    new_col        = Plater::get_next_color_for_filament();
+     add_custom_filament(new_col);
+ 
+@@ -6597,8 +6623,15 @@ void Sidebar::show_SEMM_buttons()
+     bool is_multi  = single_or_bbl && is_multi_material;  // MULTI MATERIAL WITH SINGLE EXTRUDER
+     bool is_fixed  = !is_single && !is_multi;             // MULTI EXTRUDER / TOOLCHANGER / IDEX WITH FIXED MATERIAL
+ 
+-    p->m_bpButton_add_filament->Show(single_or_bbl);
+-    p->m_bpButton_del_filament->Show(is_multi);
++    // U1-PLUS: a Snapmaker U1 may hold more filaments than toolheads. Show "Add one filament", and
++    // "Remove last filament" only for the filaments added past the toolhead count, so no filament
++    // ever moves to another toolhead. Flushing and the merge/delete menu stay hidden (toolchanger).
++    const bool u1plus_extra     = !single_or_bbl && u1plus_allows_extra_filaments();
++    const bool u1plus_can_add   = u1plus_extra && wxGetApp().preset_bundle->num_physical_filaments() < U1PLUS_MAX_FILAMENTS;
++    const bool u1plus_can_del   = u1plus_extra && p->combos_filament.size() > u1plus_toolhead_count();
++
++    p->m_bpButton_add_filament->Show(single_or_bbl || u1plus_can_add);
++    p->m_bpButton_del_filament->Show(is_multi || u1plus_can_del);
+     p->m_flushing_volume_btn->Show(  is_multi);
+ 
+     if (is_multi) {

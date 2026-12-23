@@ -1,0 +1,286 @@
+name: OrcaSlicer com botão + de filamentos (U1)
+
+# Todo dia confere se saiu versão oficial nova do OrcaSlicer. Se saiu, aplica a
+# mudança do botão "+" (patches/u1-plus.patch), compila para Windows e publica o
+# instalador em Releases. O OrcaSlicer desta versão avisa sozinho quando há uma nova.
+
+on:
+  schedule:
+    - cron: '17 9 * * *'   # 06:17 em Brasília
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Versão oficial a compilar (ex.: v2.5.4). Vazio = a mais nova.'
+        required: false
+        default: ''
+      force:
+        description: 'Compilar de novo mesmo se essa versão já estiver publicada'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-u1-plus
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Procurar versão nova
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      build: ${{ steps.find.outputs.build }}
+    steps:
+      - name: Comparar a versão oficial com as publicadas aqui
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force || github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/OrcaSlicer/OrcaSlicer/releases/latest --jq .tag_name)
+          fi
+          echo "Versão oficial: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "A versão $tag com o botão + já está publicada. Nada a fazer."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  keepalive:
+    # O GitHub desliga tarefas agendadas depois de 60 dias sem atividade no repositório.
+    name: Manter a verificação diária ligada
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          if [ $(( ($(date +%s) - last) / 86400 )) -ge 45 ]; then
+            date -u +%Y-%m-%dT%H:%M:%SZ > .github/keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/keepalive
+            git commit -m "Manter a verificação automática ligada"
+            git push
+          fi
+
+  deps:
+    name: Dependências (Windows)
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 360
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+    steps:
+      - name: Manter as quebras de linha do repositório
+        run: git config --global core.autocrlf false
+
+      - name: Baixar o código oficial ${{ needs.check.outputs.tag }}
+        uses: actions/checkout@v7
+        with:
+          repository: OrcaSlicer/OrcaSlicer
+          ref: ${{ needs.check.outputs.tag }}
+          lfs: false
+
+      - name: Ler as versões de ferramentas usadas pelo OrcaSlicer oficial
+        id: tools
+        shell: bash
+        run: |
+          cm=$(sed -n 's/.*cmakeVersion: *"\([^"]*\)".*/\1/p' .github/workflows/build_deps.yml 2>/dev/null | head -1)
+          nv=$(sed -n "s/.*NSIS_VERSION: *'\([^']*\)'.*/\1/p" .github/workflows/build_orca.yml 2>/dev/null | head -1)
+          ns=$(sed -n "s/.*NSIS_SHA256: *\([0-9A-Fa-f]\{64\}\).*/\1/p" .github/workflows/build_orca.yml 2>/dev/null | head -1)
+          echo "cmake=${cm:-~4.3.0}" >> "$GITHUB_OUTPUT"
+          if [ -z "$nv" ] || [ -z "$ns" ]; then
+            nv=3.13; ns=BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8
+          fi
+          echo "NSIS_VERSION=$nv" >> "$GITHUB_ENV"
+          echo "NSIS_SHA256=$ns" >> "$GITHUB_ENV"
+          echo "CMake ${cm:-~4.3.0} | NSIS ${nv:-padrão}"
+
+      - name: Chave do cache
+        id: key
+        shell: bash
+        run: echo "key=u1plus-deps-windows-x64-clang-${{ hashFiles('deps/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache das dependências
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          key: ${{ steps.key.outputs.key }}
+
+      - uses: lukka/get-cmake@latest
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          cmakeVersion: "${{ steps.tools.outputs.cmake }}"
+
+      - uses: microsoft/setup-msbuild@v3
+        if: steps.cache.outputs.cache-hit != 'true'
+
+      - name: Compilar as dependências
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          choco install strawberryperl -y --no-progress
+          $deps = "${{ github.workspace }}/deps/build".Replace('\', '/')
+          .\build_win.bat -d --arch x64 --deps-dir $deps -l -x
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  app:
+    name: OrcaSlicer + botão (Windows)
+    needs: [check, deps]
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Manter as quebras de linha do repositório
+        run: git config --global core.autocrlf false
+
+      - name: Baixar o código oficial ${{ needs.check.outputs.tag }}
+        uses: actions/checkout@v7
+        with:
+          repository: OrcaSlicer/OrcaSlicer
+          ref: ${{ needs.check.outputs.tag }}
+          lfs: false
+
+      - name: Ler as versões de ferramentas usadas pelo OrcaSlicer oficial
+        id: tools
+        shell: bash
+        run: |
+          cm=$(sed -n 's/.*cmakeVersion: *"\([^"]*\)".*/\1/p' .github/workflows/build_deps.yml 2>/dev/null | head -1)
+          nv=$(sed -n "s/.*NSIS_VERSION: *'\([^']*\)'.*/\1/p" .github/workflows/build_orca.yml 2>/dev/null | head -1)
+          ns=$(sed -n "s/.*NSIS_SHA256: *\([0-9A-Fa-f]\{64\}\).*/\1/p" .github/workflows/build_orca.yml 2>/dev/null | head -1)
+          echo "cmake=${cm:-~4.3.0}" >> "$GITHUB_OUTPUT"
+          if [ -z "$nv" ] || [ -z "$ns" ]; then
+            nv=3.13; ns=BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8
+          fi
+          echo "NSIS_VERSION=$nv" >> "$GITHUB_ENV"
+          echo "NSIS_SHA256=$ns" >> "$GITHUB_ENV"
+          echo "CMake ${cm:-~4.3.0} | NSIS ${nv:-padrão}"
+
+      - name: Baixar a mudança do botão +
+        uses: actions/checkout@v7
+        with:
+          path: _u1plus
+
+      - name: Aplicar a mudança do botão +
+        shell: pwsh
+        run: |
+          $patch = "_u1plus/patches/u1-plus.patch"
+          git apply --check --whitespace=nowarn $patch
+          if ($LASTEXITCODE -eq 0) {
+            git apply --whitespace=nowarn $patch
+          } else {
+            Write-Host "Tentando de novo ignorando espaços..."
+            git apply --check --ignore-whitespace --whitespace=nowarn $patch
+            if ($LASTEXITCODE -ne 0) { throw "A mudança do botão + não encaixa na versão $env:TAG. Ela precisa ser ajustada para essa versão." }
+            git apply --ignore-whitespace --whitespace=nowarn $patch
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao aplicar a mudança." }
+          $file = "src/libslic3r/AppConfig.cpp"
+          $text = [IO.File]::ReadAllText($file)
+          [IO.File]::WriteAllText($file, $text.Replace('@U1PLUS_REPO@', '${{ github.repository }}'))
+          Select-String -Path $file -Pattern 'api.github.com/repos/'
+          Select-String -Path src/slic3r/GUI/Plater.cpp -Pattern 'U1-PLUS' | Select-Object -First 3
+          Remove-Item -Recurse -Force _u1plus
+
+      - name: Restaurar as dependências
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          key: ${{ needs.deps.outputs.cache-key }}
+          fail-on-cache-miss: true
+
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "${{ steps.tools.outputs.cmake }}"
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - name: Instalar o NSIS (gera o instalador)
+        shell: pwsh
+        run: |
+          $nsisDir = Join-Path $env:RUNNER_TEMP 'nsis'
+          $zip = Join-Path $env:RUNNER_TEMP "nsis-$env:NSIS_VERSION.zip"
+          curl.exe -fsSL --retry 5 --retry-all-errors --retry-delay 15 -o $zip "https://downloads.sourceforge.net/project/nsis/NSIS%203/$env:NSIS_VERSION/nsis-$env:NSIS_VERSION.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao baixar o NSIS $env:NSIS_VERSION." }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:NSIS_SHA256) { throw "O NSIS baixado não confere com o SHA256 esperado." }
+          Expand-Archive $zip $env:RUNNER_TEMP
+          Move-Item (Join-Path $env:RUNNER_TEMP "nsis-$env:NSIS_VERSION") $nsisDir
+          & (Join-Path $nsisDir 'makensis.exe') /VERSION
+          $nsisDir | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
+
+      - name: Compilar o OrcaSlicer
+        shell: pwsh
+        run: |
+          $deps = "${{ github.workspace }}/deps/build".Replace('\', '/')
+          .\build_win.bat -s -i --arch x64 --build-dir build --deps-dir $deps -l -x
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Cache dos perfis (abre mais rápido)
+        continue-on-error: true
+        shell: cmd
+        run: scripts\build_preset_cache.bat --prune-source "build" "resources\profiles" "build\OrcaSlicer\resources\profiles"
+
+      - name: Gerar o instalador
+        working-directory: ${{ github.workspace }}/build
+        shell: pwsh
+        run: |
+          cpack -G NSIS
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content _CPack_Packages/*/NSIS/NSISOutput.log -Tail 80
+            exit 1
+          }
+
+      - name: Preparar os arquivos
+        working-directory: ${{ github.workspace }}/build
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $installer = Get-ChildItem "OrcaSlicer_Windows_Installer_*.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Instalador não encontrado." }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $installer.FullName "out/OrcaSlicer-U1-Mais_Instalador_V${ver}_x64.exe"
+          & "C:/Program Files/7-Zip/7z.exe" a -tzip "out/OrcaSlicer-U1-Mais_Portatil_V${ver}_x64.zip" "${{ github.workspace }}/build/OrcaSlicer"
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao gerar o zip." }
+          Get-ChildItem out
+
+      - name: Publicar em Releases
+        working-directory: ${{ github.workspace }}/build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $repo = "${{ github.repository }}"
+          $notes = @"
+          OrcaSlicer $ver oficial, com o botão **+** de filamentos liberado na Snapmaker U1 (até 32 filamentos no projeto).
+
+          - **Instalador:** OrcaSlicer-U1-Mais_Instalador_V${ver}_x64.exe (instala por cima do OrcaSlicer; perfis, plugins e projetos continuam).
+          - **Portátil:** OrcaSlicer-U1-Mais_Portatil_V${ver}_x64.zip
+
+          Novidades desta versão do OrcaSlicer: https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/$env:TAG
+          "@
+          gh release view $env:TAG -R $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG (Get-ChildItem out).FullName -R $repo --clobber
+          } else {
+            gh release create $env:TAG (Get-ChildItem out).FullName -R $repo --title "OrcaSlicer $ver + botão de filamentos (U1)" --notes $notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao publicar." }
